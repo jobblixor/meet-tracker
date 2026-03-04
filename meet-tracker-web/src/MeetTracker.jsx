@@ -38,13 +38,94 @@ async function listMeetsFromFirebase() {
   }
 }
 
+// --- Event Duration Estimation ---
+// Estimates how long each event takes based on its name and heat count.
+// If the extension detected real heat counts, those override defaults.
+// Track events: duration = race time × heats + transition time between heats
+// Field events: run concurrently, minimal sequential time
+function estimateEventDuration(eventName, heatsFromExtension) {
+  const name = eventName.toLowerCase();
+
+  // Detect if it's a field event
+  const isField = /shot put|discus|javelin|high jump|long jump|triple jump|pole vault|hammer|weight throw/.test(name);
+  if (isField) {
+    // Field events always count as scanned — they don't have heats
+    return { baseMinutes: 2, isField: true, heats: 1, raceMinutes: 0, distance: 0, scanned: true };
+  }
+
+  const isRelay = /relay|4x/.test(name);
+
+  let distance = 0;
+  const relayMatch = name.match(/4x(\d+)/);
+  if (relayMatch) {
+    distance = parseInt(relayMatch[1]);
+  } else {
+    const distMatch = name.match(/\b(\d{3,4})\b/);
+    if (distMatch) distance = parseInt(distMatch[1]);
+    if (/\bmile\b/i.test(name) && !/two|2/i.test(name)) distance = 1600;
+    if (/two mile|2 mile/i.test(name)) distance = 3200;
+  }
+
+  const isHurdles = /hurdle/.test(name);
+
+  let raceMinutes;
+  if (distance <= 0) {
+    raceMinutes = 3;
+  } else if (distance <= 110) {
+    raceMinutes = isHurdles ? 1.5 : 1;
+  } else if (distance <= 200) {
+    raceMinutes = 1.5;
+  } else if (distance <= 400) {
+    raceMinutes = isRelay ? 4.5 : 2;
+  } else if (distance <= 800) {
+    raceMinutes = isRelay ? 10 : 3.5;
+  } else if (distance <= 1600) {
+    raceMinutes = isRelay ? 5 : 6;
+  } else if (distance <= 3200) {
+    raceMinutes = 12;
+  } else {
+    raceMinutes = 18;
+  }
+
+  // ONLY use real heat data from the extension — no defaults
+  const hasRealHeats = heatsFromExtension && heatsFromExtension > 0;
+  const heats = hasRealHeats ? heatsFromExtension : 1;
+  const transitionMinutes = 2;
+  const totalMinutes = hasRealHeats
+    ? (raceMinutes * heats) + (transitionMinutes * Math.max(0, heats - 1))
+    : raceMinutes; // Without real heats, just use base race time (will be hidden anyway)
+
+  return {
+    baseMinutes: totalMinutes,
+    isField,
+    distance,
+    isRelay,
+    isHurdles,
+    heats,
+    raceMinutes,
+    scanned: hasRealHeats, // true = we have real heat data for this event
+  };
+}
+
 // --- ETA Prediction Engine ---
+// Uses scheduled start times + actual meet pace + per-event duration estimates
+// to predict upcoming events. Core idea: sum up estimated durations for each
+// event between now and the target, then apply the pace ratio to adjust for
+// how fast/slow the meet is actually running.
 function predictETAs(events, currentTime) {
   if (!events || !events.length) return [];
 
+  // Parse all scheduled start times and estimate durations
+  const today = new Date(currentTime);
+  const enrichedEvents = events.map((e) => ({
+    ...e,
+    scheduledTime: parseTimeString(e.startTime, today),
+    duration: estimateEventDuration(e.name, e.heats),
+  }));
+
+  // Find the current position in the meet
   const completedIndices = [];
   let inProgressIdx = -1;
-
   events.forEach((e, i) => {
     if (e.status === "completed") completedIndices.push(i);
     if (e.status === "in-progress" && inProgressIdx === -1) inProgressIdx = i;
@@ -54,22 +135,63 @@ function predictETAs(events, currentTime) {
     : completedIndices.length > 0 ? completedIndices[completedIndices.length - 1]
     : -1;
 
-  // Try to estimate pace from start times if available
-  let avgMinutesPerEvent = 6; // default fallback
-  const timePairs = [];
-  for (let i = 1; i < events.length; i++) {
-    const prev = parseTimeString(events[i-1].startTime);
-    const curr = parseTimeString(events[i].startTime);
-    if (prev && curr && curr > prev) {
-      timePairs.push((curr - prev) / 60000);
+  // Calculate total scheduled duration for completed events to establish pace ratio
+  // Sum the estimated durations of completed events
+  let scheduledDurationCompleted = 0;
+  for (let i = 0; i <= currentIdx && i < enrichedEvents.length; i++) {
+    if (!enrichedEvents[i].duration.isField) {
+      scheduledDurationCompleted += enrichedEvents[i].duration.baseMinutes;
     }
   }
-  if (timePairs.length >= 2) {
-    avgMinutesPerEvent = timePairs.reduce((a,b) => a+b, 0) / timePairs.length;
+
+  // Calculate pace ratio from scheduled times if available
+  let paceRatio = 1.0;
+  let paceConfidence = 0;
+
+  if (currentIdx >= 0 && completedIndices.length >= 2) {
+    // Find first completed event with a scheduled time
+    const firstWithTime = enrichedEvents.find(
+      (e) => e.status === "completed" && e.scheduledTime
+    );
+
+    if (firstWithTime && firstWithTime.scheduledTime) {
+      const firstIdx = enrichedEvents.indexOf(firstWithTime);
+
+      // Sum estimated durations from first timed event to current
+      let estimatedDuration = 0;
+      for (let i = firstIdx; i <= currentIdx; i++) {
+        if (!enrichedEvents[i].duration.isField) {
+          estimatedDuration += enrichedEvents[i].duration.baseMinutes;
+        }
+      }
+
+      // Actual elapsed time
+      const actualElapsed = (currentTime - firstWithTime.scheduledTime) / 60000;
+
+      if (estimatedDuration > 0 && actualElapsed > 0) {
+        paceRatio = actualElapsed / estimatedDuration;
+        paceRatio = Math.max(0.3, Math.min(3.0, paceRatio));
+        paceConfidence = Math.min(1.0, completedIndices.length / 6);
+      }
+    }
   }
 
+  // Effective pace multiplier (blend toward 1.0 when confidence is low)
+  const effectivePaceRatio = paceConfidence * paceRatio + (1 - paceConfidence) * 1.0;
+
+  // Calculate cumulative time-to-event for each pending event
+  // by summing estimated durations from current position forward
   let foundUpNext = false;
-  return events.map((event, i) => {
+  let cumulativeMinutes = 0;
+
+  // If there's an in-progress event, add its remaining time estimate
+  if (inProgressIdx >= 0) {
+    const ipDuration = enrichedEvents[inProgressIdx].duration;
+    // Assume we're halfway through the current event on average
+    cumulativeMinutes = (ipDuration.isField ? 1 : ipDuration.baseMinutes * 0.5);
+  }
+
+  return enrichedEvents.map((event, i) => {
     let displayStatus = event.status;
     if (!foundUpNext && event.status === "pending") {
       displayStatus = "up-next";
@@ -80,29 +202,84 @@ function predictETAs(events, currentTime) {
       return { ...event, displayStatus, predictedETA: null, minutesAway: null, confidence: "done" };
     }
 
-    const eventsAway = i - currentIdx;
-    if (eventsAway <= 0) {
+    // No reference point yet (no events started)
+    if (currentIdx < 0) {
+      return {
+        ...event,
+        displayStatus,
+        predictedETA: null,
+        minutesAway: null,
+        confidence: event.duration.scanned ? "waiting" : "scanning",
+        scanned: event.duration.scanned,
+        heatsDetected: event.duration.scanned ? event.duration.heats : null,
+      };
+    }
+
+    if (i <= currentIdx) {
       return { ...event, displayStatus, predictedETA: null, minutesAway: null, confidence: "done" };
     }
 
-    const minutesAway = eventsAway * avgMinutesPerEvent;
-    const predictedETA = new Date(currentTime.getTime() + minutesAway * 60000);
+    // Check if ALL events between current position and this one have been scanned
+    // If any event in the path is unscanned, we can't give a reliable ETA
+    let allScanned = true;
+    for (let j = currentIdx + 1; j <= i; j++) {
+      if (!enrichedEvents[j].duration.scanned) {
+        allScanned = false;
+        break;
+      }
+    }
 
+    if (!allScanned) {
+      return {
+        ...event,
+        displayStatus,
+        predictedETA: null,
+        minutesAway: null,
+        confidence: "scanning",
+        scanned: event.duration.scanned,
+        heatsDetected: event.duration.scanned ? event.duration.heats : null,
+      };
+    }
+
+    // All events in path are scanned — calculate real ETA
+    let minutesToThis = 0;
+    for (let j = currentIdx + 1; j <= i; j++) {
+      minutesToThis += enrichedEvents[j].duration.baseMinutes;
+    }
+
+    // Add remaining time of in-progress event
+    if (inProgressIdx >= 0) {
+      const ipDur = enrichedEvents[inProgressIdx].duration;
+      minutesToThis += (ipDur.isField ? 0.5 : ipDur.baseMinutes * 0.5);
+    }
+
+    // Apply pace ratio
+    const adjustedMinutes = Math.round(minutesToThis * effectivePaceRatio);
+    const predictedETA = new Date(currentTime.getTime() + adjustedMinutes * 60000);
+
+    // Confidence based on distance + data quality
     let confidence = "high";
-    if (currentIdx < 0) confidence = "waiting";
-    else if (minutesAway > 90) confidence = "low";
-    else if (minutesAway > 45) confidence = "moderate";
+    if (paceConfidence < 0.3) confidence = "moderate";
+    else if (adjustedMinutes > 90) confidence = "low";
+    else if (adjustedMinutes > 45) confidence = "moderate";
 
-    return { ...event, displayStatus, predictedETA, minutesAway: Math.round(minutesAway), confidence };
+    return {
+      ...event,
+      displayStatus,
+      predictedETA,
+      minutesAway: adjustedMinutes,
+      confidence,
+      scanned: true,
+      heatsDetected: event.duration.heats,
+    };
   });
 }
 
-function parseTimeString(str) {
+function parseTimeString(str, referenceDate) {
   if (!str) return null;
-  // Try parsing "9:00 AM", "12:30", "9:45 AM" etc
   try {
-    const today = new Date();
-    const d = new Date(today.toDateString() + " " + str);
+    const ref = referenceDate || new Date();
+    const d = new Date(ref.toDateString() + " " + str);
     return isNaN(d) ? null : d;
   } catch { return null; }
 }
@@ -143,7 +320,10 @@ function StatusPill({ status }) {
 }
 
 function ConfidenceDot({ confidence }) {
-  const color = { high: "#22c55e", moderate: "#eab308", low: "#ef4444", done: "transparent", waiting: "#475569" }[confidence] || "#475569";
+  const color = { high: "#22c55e", moderate: "#eab308", low: "#ef4444", done: "transparent", waiting: "#475569", scanning: "#3b82f6" }[confidence] || "#475569";
+  if (confidence === "scanning") {
+    return <span style={{ display: "inline-block", width: "6px", height: "6px", borderRadius: "50%", background: color, flexShrink: 0, animation: "pulse 1.5s ease-in-out infinite" }} />;
+  }
   return <span style={{ display: "inline-block", width: "6px", height: "6px", borderRadius: "50%", background: color, flexShrink: 0 }} />;
 }
 
@@ -352,6 +532,14 @@ function LiveTracker({ meetId, meetData, events, lastUpdated, onDisconnect }) {
   const updateAge = lastUpdated ? Math.round((Date.now() - lastUpdated) / 1000) : null;
   const isLive = updateAge !== null && updateAge < 120;
   const meetName = meetData?.meetName || `Meet #${meetId}`;
+  const heatScanDone = meetData?.heatScanComplete === true;
+
+  // Count scanned vs total non-field pending events
+  const pendingNonField = eventsWithETAs.filter(e =>
+    e.status !== "completed" && e.status !== "in-progress" && !e.duration?.isField
+  );
+  const scannedCount = pendingNonField.filter(e => e.scanned || e.duration?.scanned).length;
+  const totalToScan = pendingNonField.length;
 
   return (
     <div>
@@ -415,6 +603,44 @@ function LiveTracker({ meetId, meetData, events, lastUpdated, onDisconnect }) {
 
       <ProgressBar events={events} />
 
+      {/* Heat scan progress banner */}
+      {!heatScanDone && totalToScan > 0 && (
+        <div style={{
+          padding: "10px 14px", marginBottom: "14px", borderRadius: "10px",
+          background: "rgba(96,165,250,0.06)", border: "1px solid rgba(96,165,250,0.12)",
+          display: "flex", alignItems: "center", gap: "10px",
+        }}>
+          <div style={{
+            width: "14px", height: "14px", borderRadius: "50%",
+            border: "2px solid rgba(96,165,250,0.3)",
+            borderTopColor: "#3b82f6",
+            animation: "spin 1s linear infinite",
+          }} />
+          <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
+          <div>
+            <span style={{
+              fontSize: "12px", color: "#93c5fd", fontFamily: "'Outfit', sans-serif", fontWeight: 600,
+            }}>Scanning heats...</span>
+            <span style={{
+              fontSize: "11px", color: "#64748b", fontFamily: "'IBM Plex Mono', monospace", marginLeft: "8px",
+            }}>{scannedCount}/{totalToScan} events</span>
+          </div>
+        </div>
+      )}
+
+      {heatScanDone && totalToScan > 0 && scannedCount === totalToScan && (
+        <div style={{
+          padding: "8px 14px", marginBottom: "14px", borderRadius: "10px",
+          background: "rgba(34,197,94,0.06)", border: "1px solid rgba(34,197,94,0.12)",
+          display: "flex", alignItems: "center", gap: "8px",
+        }}>
+          <span style={{ fontSize: "12px" }}>✓</span>
+          <span style={{
+            fontSize: "11px", color: "#4ade80", fontFamily: "'IBM Plex Mono', monospace", fontWeight: 600,
+          }}>All events scanned — ETAs are based on real heat data</span>
+        </div>
+      )}
+
       {/* Filter */}
       <div style={{ display: "flex", gap: "6px", marginBottom: "16px" }}>
         {["all", "mine"].map((mode) => (
@@ -472,20 +698,39 @@ function LiveTracker({ meetId, meetData, events, lastUpdated, onDisconnect }) {
                       color: isActive ? "#f97316" : "#475569", fontWeight: isActive ? 600 : 500,
                     }}>{event.startTime}</span>
                   )}
-                  {event.predictedETA && !isDone && !isActive && !event.startTime && (
-                    <span style={{ fontFamily: "'IBM Plex Mono', monospace", fontSize: "11px", color: "#64748b" }}>
-                      {formatTime(event.predictedETA)}
-                    </span>
-                  )}
                   <StatusPill status={ds} />
                 </div>
               </div>
-              {event.minutesAway != null && !isDone && !isActive && (
+              {/* ETA line — only shows when scanned */}
+              {!isDone && !isActive && event.confidence === "scanning" && (
                 <div style={{
                   marginLeft: "50px", fontSize: "11px",
-                  color: ds === "up-next" ? "#3b82f6" : "#475569",
+                  color: "#475569",
                   fontFamily: "'IBM Plex Mono', monospace", fontWeight: 500,
-                }}>{formatMinutesAway(event.minutesAway)}</div>
+                  fontStyle: "italic",
+                }}>scanning...</div>
+              )}
+              {!isDone && !isActive && event.minutesAway != null && event.confidence !== "scanning" && (
+                <div style={{
+                  marginLeft: "50px", fontSize: "11px",
+                  color: ds === "up-next" ? "#3b82f6" : "#94a3b8",
+                  fontFamily: "'IBM Plex Mono', monospace", fontWeight: 500,
+                  display: "flex", alignItems: "center", gap: "8px",
+                }}>
+                  <span>{formatMinutesAway(event.minutesAway)}</span>
+                  {event.heatsDetected && event.heatsDetected > 1 && (
+                    <span style={{
+                      fontSize: "9px", color: "#64748b",
+                      background: "#0f172a", padding: "1px 5px", borderRadius: "4px",
+                      border: "1px solid #1e293b",
+                    }}>{event.heatsDetected} heats</span>
+                  )}
+                  {event.predictedETA && (
+                    <span style={{ color: "#475569" }}>
+                      est. {formatTime(event.predictedETA)}
+                    </span>
+                  )}
+                </div>
               )}
             </div>
           );
